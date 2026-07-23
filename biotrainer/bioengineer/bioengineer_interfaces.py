@@ -1,3 +1,4 @@
+import os
 import torch
 
 from tqdm import tqdm
@@ -252,41 +253,79 @@ class BertLikeEngineer(BioEngineerModelWrapper, ABC):
         return start, end, windowed_tokens, windowed_mask
 
     def _get_masked_log_probabilities(self, sequence: str) -> torch.Tensor:
-        # Tokenize the sequence
-        tokenized_sequences, attention_mask = self._tokenize([sequence], preprocess=True)
+        # Masked-marginals scores each position from an independent forward with
+        # that position masked. Those forwards are independent, so we batch them
+        # (env BIOTRAINER_MASKED_MARGINALS_BATCH, default 128) instead of running
+        # one batch-1 forward per position. batch<=1 keeps the original path.
+        batch_size = int(os.environ.get("BIOTRAINER_MASKED_MARGINALS_BATCH", "128"))
+        if batch_size <= 1:
+            return self._masked_log_probabilities_unbatched(sequence)
+        return self._masked_log_probabilities_batched(sequence, batch_size)
 
-        # Get mask token ID
+    def _masked_log_probabilities_unbatched(self, sequence: str) -> torch.Tensor:
+        # Reference implementation: one batch-1 forward per masked position.
+        tokenized_sequences, attention_mask = self._tokenize([sequence], preprocess=True)
         mask_token_id = self.get_mask_token_id()
 
         all_token_probs = []
 
-        # Iterate through all positions (excluding BOS and EOS)
-        # tokenized_sequences[0, 0] = BOS
-        # tokenized_sequences[0, 1:-1] = actual sequence
-        # tokenized_sequences[0, -1] = EOS
+        # tokenized_sequences[0, 0] = BOS, [0, 1:-1] = sequence, [0, -1] = EOS
         seq_len = tokenized_sequences.size(1)
 
         for i in tqdm(range(seq_len), desc="Computing masked probabilities", unit="pos", ncols=100, leave=False):
-            # Clone and mask position i
             batch_tokens_masked = tokenized_sequences.clone()
             batch_tokens_masked[0, i] = mask_token_id
 
-            # Get optimal window
             start, end, windowed_tokens, windowed_mask = self._get_windowed_tokens(batch_tokens_masked, attention_mask,
                                                                                    masked_position=i,
                                                                                    seq_len_with_special=seq_len)
             logits = self._model_forward_fn(input_ids=windowed_tokens,
-                                            attention_mask=windowed_mask) # [seq_len, vocab_size] without EOS/BOS
-
-            # Get log probabilities for the masked position
+                                            attention_mask=windowed_mask)  # [W, vocab] (batch-1 squeezed)
+            if logits.dim() == 3:
+                logits = logits[0]
             token_position = i - start
-            token_logits = logits[token_position]  # [vocab_size]
-            all_token_probs.append(token_logits.cpu())
+            all_token_probs.append(logits[token_position].cpu())  # [vocab]
 
-        # Stack all position logits: [seq_len, vocab_size]
-        logits = torch.stack(all_token_probs, dim=0)
+        logits = torch.stack(all_token_probs, dim=0)  # [seq_len, vocab]
+        log_probs = torch.log_softmax(logits, dim=-1)
+        return self._strip_special_tokens(log_probs)
 
-        # Use full vocabulary for probabilities (ProteinGym approach)
+    def _masked_log_probabilities_batched(self, sequence: str, batch_size: int) -> torch.Tensor:
+        # Same math as the unbatched path, but the per-position masked forwards
+        # are stacked and run in batches. Each position's window (from
+        # get_optimal_window) has a uniform width within a sequence, so the
+        # masked variants stack into a rectangular [n_pos, W] tensor.
+        tokenized_sequences, attention_mask = self._tokenize([sequence], preprocess=True)
+        mask_token_id = self.get_mask_token_id()
+        seq_len = tokenized_sequences.size(1)
+
+        win_ids, win_masks, local_pos = [], [], []
+        for i in range(seq_len):
+            batch_tokens_masked = tokenized_sequences.clone()
+            batch_tokens_masked[0, i] = mask_token_id
+            start, end, windowed_tokens, windowed_mask = self._get_windowed_tokens(batch_tokens_masked, attention_mask,
+                                                                                   masked_position=i,
+                                                                                   seq_len_with_special=seq_len)
+            win_ids.append(windowed_tokens[0])                                  # [W]
+            win_masks.append(None if windowed_mask is None else windowed_mask[0])
+            local_pos.append(i - start)
+
+        win_ids_t = torch.stack(win_ids, dim=0)                                 # [seq_len, W]
+        win_mask_t = None if win_masks[0] is None else torch.stack(win_masks, dim=0)
+
+        all_token_probs = [None] * seq_len
+        for j in tqdm(range(0, seq_len, batch_size), desc="Computing masked probabilities",
+                      unit="batch", ncols=100, leave=False):
+            ids = win_ids_t[j:j + batch_size]
+            am = None if win_mask_t is None else win_mask_t[j:j + batch_size]
+            logits = self._model_forward_fn(input_ids=ids, attention_mask=am)   # [B, W, vocab]
+            if logits.dim() == 2:  # run_model squeezed a size-1 trailing batch
+                logits = logits.unsqueeze(0)
+            for b in range(ids.size(0)):
+                idx = j + b
+                all_token_probs[idx] = logits[b, local_pos[idx]].cpu()          # [vocab]
+
+        logits = torch.stack(all_token_probs, dim=0)                            # [seq_len, vocab]
         log_probs = torch.log_softmax(logits, dim=-1)
         return self._strip_special_tokens(log_probs)
 
